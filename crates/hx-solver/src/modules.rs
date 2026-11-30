@@ -289,6 +289,43 @@ pub fn path_to_module_name(base_dir: &Path, file_path: &Path) -> Option<String> 
     }
 }
 
+/// The contents of the files a source's quoted CPP includes
+/// (`#include "File.hs"`) name, resolved against the source's directory,
+/// and of the files those include (to a small depth).
+fn included_sources(path: &Path, content: &str) -> Vec<String> {
+    const MAX_DEPTH: usize = 8;
+    let mut out = Vec::new();
+    let mut pending: Vec<(PathBuf, String, usize)> =
+        vec![(path.to_path_buf(), content.to_string(), 0)];
+    while let Some((file, text, depth)) = pending.pop() {
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
+        for line in text.lines() {
+            let Some(rest) = line.trim_start().strip_prefix('#') else {
+                continue;
+            };
+            let Some(rest) = rest.trim_start().strip_prefix("include") else {
+                continue;
+            };
+            let Some(name) = rest
+                .trim()
+                .strip_prefix('"')
+                .and_then(|r| r.strip_suffix('"'))
+            else {
+                continue;
+            };
+            let included = dir.join(name);
+            if let Ok(body) = fs::read_to_string(&included) {
+                out.push(body.clone());
+                pending.push((included, body, depth + 1));
+            }
+        }
+    }
+    out
+}
+
 /// Build a module graph from source directories.
 pub fn build_module_graph(src_dirs: &[PathBuf]) -> Result<ModuleGraph, ModuleError> {
     let mut graph = ModuleGraph::new();
@@ -298,7 +335,17 @@ pub fn build_module_graph(src_dirs: &[PathBuf]) -> Result<ModuleGraph, ModuleErr
 
         for file_path in files {
             let content = fs::read_to_string(&file_path)?;
-            let imports = parse_imports(&content);
+            let mut imports = parse_imports(&content);
+            // A quoted CPP include is part of the module: os-string's
+            // `System/OsString/Posix.hs` is a few `#define`s and
+            // `#include "Common.hs"`, which holds all its imports.
+            for included in included_sources(&file_path, &content) {
+                for import in parse_imports(&included) {
+                    if !imports.contains(&import) {
+                        imports.push(import);
+                    }
+                }
+            }
 
             if let Some(module_name) = path_to_module_name(src_dir, &file_path) {
                 let info = ModuleInfo {
@@ -318,6 +365,38 @@ pub fn build_module_graph(src_dirs: &[PathBuf]) -> Result<ModuleGraph, ModuleErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_build_module_graph_follows_quoted_includes() {
+        let dir = std::env::temp_dir().join(format!("hx-include-imports-{}", std::process::id()));
+        let pkg = dir.join("Pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            pkg.join("Common.hs"),
+            "import Pkg.Encoding\nimport Data.Char\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("Posix.hs"),
+            "{-# LANGUAGE CPP #-}\n#define PLATFORM Posix\n#include \"Common.hs\"\n",
+        )
+        .unwrap();
+        fs::write(pkg.join("Encoding.hs"), "module Pkg.Encoding where\n").unwrap();
+        let graph = build_module_graph(std::slice::from_ref(&dir)).unwrap();
+        fs::remove_dir_all(&dir).ok();
+        let posix = graph
+            .modules
+            .get("Pkg.Posix")
+            .expect("Pkg.Posix in the graph");
+        assert!(
+            posix.imports.contains(&"Pkg.Encoding".to_string()),
+            "{:?}",
+            posix.imports
+        );
+        let order = graph.topological_order().unwrap();
+        let at = |m: &str| order.iter().position(|n| n == m).unwrap();
+        assert!(at("Pkg.Encoding") < at("Pkg.Posix"), "{order:?}");
+    }
 
     #[test]
     fn test_restrict_to_reachable_modules() {
