@@ -5,7 +5,7 @@
 
 #![allow(dead_code)]
 
-use notify_debouncer_mini::{DebouncedEventKind, Debouncer, new_debouncer};
+use notify_debouncer_mini::{DebouncedEventBatch, DebouncedEventKind, Debouncer, new_debouncer};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
@@ -42,9 +42,9 @@ impl FileWatcher {
 
         let mut debouncer = new_debouncer(
             Duration::from_millis(debounce_ms),
-            move |events: Result<Vec<notify_debouncer_mini::DebouncedEvent>, _>| {
+            move |events: notify_debouncer_mini::DebounceEventResult| {
                 match events {
-                    Ok(events) => {
+                    Ok(DebouncedEventBatch::Events(events)) => {
                         let changes: Vec<FileChange> = events
                             .into_iter()
                             .filter_map(|event| {
@@ -70,6 +70,13 @@ impl FileWatcher {
                             warn!("Failed to send file change events: {}", e);
                         }
                     }
+                    // The backend missed events. The server reacts to
+                    // individual Haskell-file changes only, so there is nothing
+                    // to replay; say so rather than stay silent.
+                    Ok(DebouncedEventBatch::Rescan) => {
+                        warn!("File watcher missed events; changes made meanwhile may be unseen");
+                    }
+                    Ok(_) => {}
                     Err(e) => {
                         warn!("File watch error: {:?}", e);
                     }
