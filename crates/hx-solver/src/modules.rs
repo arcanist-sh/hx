@@ -189,8 +189,20 @@ impl ModuleGraph {
 pub fn parse_imports(source: &str) -> Vec<String> {
     let mut imports = Vec::new();
 
+    let mut comment_depth = 0usize;
+
     for line in source.lines() {
         let trimmed = line.trim();
+
+        // Skip block comments, which show imports in examples (QuickCheck's
+        // module documentation imports QuickCheck).
+        let in_comment = comment_depth > 0;
+        if in_comment || trimmed.starts_with("{-") {
+            let opened = trimmed.matches("{-").count();
+            let closed = trimmed.matches("-}").count();
+            comment_depth = (comment_depth + opened).saturating_sub(closed);
+            continue;
+        }
 
         // Skip comments
         if trimmed.starts_with("--") {
@@ -409,6 +421,12 @@ main = return ()
         assert!(imports.contains(&"Data.List".to_string()));
         assert!(imports.contains(&"Data.Map".to_string()));
         assert!(imports.contains(&"Control.Monad".to_string()));
+    }
+
+    #[test]
+    fn test_parse_imports_skips_block_comments() {
+        let source = "{-# LANGUAGE CPP #-}\n{-|\n  import Fake.One\n  {- nested -}\n  import Fake.Two\n-}\nmodule M where\nimport Real\n";
+        assert_eq!(parse_imports(source), vec!["Real"]);
     }
 
     #[test]

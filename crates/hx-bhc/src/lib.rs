@@ -388,14 +388,14 @@ enum BhcOutput {
 /// Whether a project builds an executable, so the BHC build should link.
 ///
 /// With a `.cabal` file this follows its stanzas: a package without an
-/// `executable` stanza is a library and is compiled without linking. Without
-/// one, the project links when one of its sources is a `Main` module.
+/// `executable` stanza that is buildable is a library and is compiled without
+/// linking. Without one, the project links when one of its sources is a `Main` module.
 pub fn links_executable(project_root: &Path, sources: &[PathBuf]) -> bool {
     if let Some(cabal) = hx_config::workspace::find_cabal_file(project_root)
         && let Ok(content) = std::fs::read_to_string(&cabal)
     {
-        return !hx_config::workspace::scan_cabal(&content)
-            .executables
+        return !hx_solver::parse_cabal(&content)
+            .buildable_executables
             .is_empty();
     }
     sources.iter().any(|src| {
