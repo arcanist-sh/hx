@@ -189,8 +189,20 @@ impl ModuleGraph {
 pub fn parse_imports(source: &str) -> Vec<String> {
     let mut imports = Vec::new();
 
+    let mut comment_depth = 0usize;
+
     for line in source.lines() {
         let trimmed = line.trim();
+
+        // Skip block comments, which show imports in examples (QuickCheck's
+        // module documentation imports QuickCheck).
+        let in_comment = comment_depth > 0;
+        if in_comment || trimmed.starts_with("{-") {
+            let opened = trimmed.matches("{-").count();
+            let closed = trimmed.matches("-}").count();
+            comment_depth = (comment_depth + opened).saturating_sub(closed);
+            continue;
+        }
 
         // Skip comments
         if trimmed.starts_with("--") {
@@ -252,6 +264,49 @@ fn extract_module_name(line: &str) -> Option<String> {
     None
 }
 
+/// The local files a source pulls in with CPP `#include "..."`, transitively.
+///
+/// Such a file can hold the module's imports: os-string's `Posix.hs` and
+/// `Windows.hs` are a few `#define`s and `#include "Common.hs"`. Read without
+/// it they seem to depend on nothing, and are compiled before the modules they
+/// import. A name is looked up beside the including file, then in `src_dirs`;
+/// one found in neither (`MachDeps.h`) is a system header and holds no imports.
+fn included_files(file_path: &Path, source: &str, src_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut pending = vec![(file_path.to_path_buf(), source.to_string())];
+    while let Some((path, text)) = pending.pop() {
+        for name in text.lines().filter_map(included_name) {
+            let resolved = path
+                .parent()
+                .into_iter()
+                .chain(src_dirs.iter().map(PathBuf::as_path))
+                .map(|dir| dir.join(name))
+                .find(|candidate| candidate.is_file());
+            let Some(resolved) = resolved else { continue };
+            if resolved == file_path || found.contains(&resolved) {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&resolved) {
+                found.push(resolved.clone());
+                pending.push((resolved, text));
+            }
+        }
+    }
+    found
+}
+
+/// The file name in a `#include "name"` line.
+fn included_name(line: &str) -> Option<&str> {
+    line.trim_start()
+        .strip_prefix('#')?
+        .trim_start()
+        .strip_prefix("include")?
+        .trim_start()
+        .strip_prefix('"')?
+        .split('"')
+        .next()
+}
+
 /// Scan a directory for Haskell source files.
 pub fn find_haskell_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -298,7 +353,15 @@ pub fn build_module_graph(src_dirs: &[PathBuf]) -> Result<ModuleGraph, ModuleErr
 
         for file_path in files {
             let content = fs::read_to_string(&file_path)?;
-            let imports = parse_imports(&content);
+            let mut imports = parse_imports(&content);
+            for included in included_files(&file_path, &content, src_dirs) {
+                let text = fs::read_to_string(&included)?;
+                for import in parse_imports(&text) {
+                    if !imports.contains(&import) {
+                        imports.push(import);
+                    }
+                }
+            }
 
             if let Some(module_name) = path_to_module_name(src_dir, &file_path) {
                 let info = ModuleInfo {
@@ -358,6 +421,26 @@ main = return ()
         assert!(imports.contains(&"Data.List".to_string()));
         assert!(imports.contains(&"Data.Map".to_string()));
         assert!(imports.contains(&"Control.Monad".to_string()));
+    }
+
+    #[test]
+    fn test_parse_imports_skips_block_comments() {
+        let source = "{-# LANGUAGE CPP #-}\n{-|\n  import Fake.One\n  {- nested -}\n  import Fake.Two\n-}\nmodule M where\nimport Real\n";
+        assert_eq!(parse_imports(source), vec!["Real"]);
+    }
+
+    #[test]
+    fn test_imports_of_an_included_file_order_the_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
+        write("Posix.hs", "#define POSIX\n#include \"Common.hs\"\n");
+        write(
+            "Common.hs",
+            "#include \"MachDeps.h\"\nmodule MODULE_NAME where\nimport Encoding\n",
+        );
+        write("Encoding.hs", "module Encoding where\n");
+        let graph = build_module_graph(&[dir.path().to_path_buf()]).unwrap();
+        assert_eq!(graph.modules["Posix"].imports, vec!["Encoding"]);
     }
 
     #[test]

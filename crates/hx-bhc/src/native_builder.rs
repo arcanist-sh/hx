@@ -56,10 +56,13 @@ fn declared_modules(project_root: &Path) -> Vec<String> {
                 .cloned(),
         );
     }
+    let buildable = hx_solver::parse_cabal(&content).buildable_executables;
     for exe in &info.executables {
-        modules.extend(exe.other_modules.iter().cloned());
+        if buildable.contains(&exe.name) {
+            modules.extend(exe.other_modules.iter().cloned());
+        }
     }
-    if !info.executables.is_empty() {
+    if !buildable.is_empty() {
         modules.push("Main".to_string());
     }
     modules
