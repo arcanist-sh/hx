@@ -129,7 +129,7 @@ mise install
 ```
 
 This will install:
-- Rust 1.99.1
+- Rust 1.100.1
 
 ## Links
 

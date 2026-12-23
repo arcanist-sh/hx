@@ -90,7 +90,9 @@ once_cell = "1"
 # hx downloads and verifies the release itself; self_update only extracts and
 # swaps the binary. It needs an HTTP backend to compile: ureq (rustls + ring),
 # because its reqwest backend selects aws-lc-rs, a C build that the
-# cross-compiled release targets would then need.
+# cross-compiled release targets would then need. ureq 3.6 made the same switch,
+# so Cargo.lock stays on ureq 3.5: after `cargo update`, run
+# `cargo update ureq --precise 3.5.0`.
 self_update = { version = "1", default-features = false, features = ["ureq", "rustls", "archive-tar", "archive-zip", "compression-tar-gz", "compression-zip-deflate"] }
 
 # Archive creation

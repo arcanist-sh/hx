@@ -5,7 +5,7 @@ use hx_config::{Project, find_project_root};
 use hx_toolchain::AutoInstallPolicy;
 use hx_ui::Output;
 use notify_debouncer_mini::notify::RecursiveMode;
-use notify_debouncer_mini::{DebouncedEventKind, new_debouncer};
+use notify_debouncer_mini::{DebouncedEventBatch, DebouncedEventKind, new_debouncer};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -105,7 +105,19 @@ pub async fn run(
     // Main watch loop
     loop {
         match rx.recv() {
-            Ok(Ok(events)) => {
+            // The backend missed events: a change may have gone unseen, so
+            // build as if one had been seen.
+            Ok(Ok(DebouncedEventBatch::Rescan)) => {
+                if clear {
+                    clear_terminal();
+                }
+                output.warn("File watcher missed events; rebuilding");
+                println!();
+                let start = Instant::now();
+                let result = run_action(test, package.clone(), policy, lock, output).await;
+                print_build_status(result, start.elapsed(), output);
+            }
+            Ok(Ok(DebouncedEventBatch::Events(events))) => {
                 // Filter for relevant events
                 let relevant_events: Vec<_> = events
                     .iter()
@@ -150,6 +162,7 @@ pub async fn run(
                     print_build_status(result, start.elapsed(), output);
                 }
             }
+            Ok(Ok(_)) => {}
             Ok(Err(error)) => {
                 output.error(&format!("Watch error: {}", error));
             }

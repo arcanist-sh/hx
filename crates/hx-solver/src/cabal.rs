@@ -7,6 +7,7 @@ use crate::condition::{CabalContext, parse_condition};
 use crate::package::Dependency;
 use crate::version::{VersionConstraint, parse_constraint};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Parsed information from a .cabal file (minimal, for dependency resolution).
@@ -20,6 +21,9 @@ pub struct CabalFile {
     pub library_deps: Vec<Dependency>,
     /// Build dependencies from executable sections
     pub executable_deps: Vec<Dependency>,
+    /// The executables that are buildable in this context: `buildable: False`,
+    /// often behind a flag (async's `bench`), disables one.
+    pub buildable_executables: Vec<String>,
 }
 
 impl CabalFile {
@@ -258,9 +262,11 @@ pub struct TestSuiteConfig {
 
 /// Parse a .cabal file and extract full build information.
 pub fn parse_cabal_full(content: &str) -> PackageBuildInfo {
+    let content = &*expand_common_stanzas(content);
     let mut info = PackageBuildInfo::default();
     let mut current_section = Section::TopLevel;
     let mut current_library = LibraryConfig::default();
+    let mut sub_libraries: Vec<(String, LibraryConfig)> = Vec::new();
     let mut current_executable: Option<ExecutableConfig> = None;
     let mut current_test_suite: Option<TestSuiteConfig> = None;
     let mut current_custom_setup = CustomSetupConfig::default();
@@ -291,6 +297,9 @@ pub fn parse_cabal_full(content: &str) -> PackageBuildInfo {
             match current_section {
                 Section::Library => {
                     info.library = Some(std::mem::take(&mut current_library));
+                }
+                Section::SubLibrary(name) => {
+                    sub_libraries.push((name, std::mem::take(&mut current_library)));
                 }
                 Section::Executable(_) => {
                     if let Some(exe) = current_executable.take() {
@@ -383,6 +392,7 @@ pub fn parse_cabal_full(content: &str) -> PackageBuildInfo {
         Section::Library => {
             info.library = Some(current_library);
         }
+        Section::SubLibrary(name) => sub_libraries.push((name, current_library)),
         Section::Executable(_) => {
             if let Some(exe) = current_executable {
                 info.executables.push(exe);
@@ -399,7 +409,106 @@ pub fn parse_cabal_full(content: &str) -> PackageBuildInfo {
         _ => {}
     }
 
+    if let Some(library) = &mut info.library {
+        merge_sub_libraries(library, &info.name, sub_libraries);
+    }
+
     info
+}
+
+/// `content` with each `import: name` in a stanza replaced by the lines of
+/// `common name`. Their fields (dependencies, extensions) belong to the
+/// importing component; a package that keeps `build-depends: base` in a common
+/// stanza otherwise seems to have no dependencies.
+fn expand_common_stanzas(content: &str) -> Cow<'_, str> {
+    // Every `.cabal` file of the index is parsed, few have common stanzas.
+    if !content
+        .lines()
+        .any(|line| ci_starts_with(line.trim_start(), "common "))
+    {
+        return Cow::Borrowed(content);
+    }
+    let mut stanzas: HashMap<String, Vec<String>> = HashMap::new();
+    let mut current: Option<String> = None;
+    let mut expanded: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if indent_width(line) == 0 && !trimmed.is_empty() && !trimmed.starts_with("--") {
+            current = ci_starts_with(trimmed, "common ")
+                .then(|| trimmed[7..].trim().to_ascii_lowercase());
+        }
+        let imported: Vec<String> = match parse_field(line) {
+            Some((key, names)) if key.eq_ignore_ascii_case("import") => names
+                .split(',')
+                .filter_map(|name| stanzas.get(&name.trim().to_ascii_lowercase()))
+                .flatten()
+                .cloned()
+                .collect(),
+            _ => vec![line.to_string()],
+        };
+        if let Some(name) = &current
+            && indent_width(line) > 0
+        {
+            stanzas
+                .entry(name.clone())
+                .or_default()
+                .extend(imported.iter().cloned());
+        }
+        expanded.extend(imported);
+    }
+    Cow::Owned(expanded.join("\n"))
+}
+
+/// Fold the internal libraries `library` depends on into it: hx builds a
+/// package's library as one unit, and attoparsec's main library imports
+/// modules only `library attoparsec-internal` has, in its own directory.
+fn merge_sub_libraries(
+    library: &mut LibraryConfig,
+    package: &str,
+    mut sub_libraries: Vec<(String, LibraryConfig)>,
+) {
+    let mut i = 0;
+    while i < library.build_depends.len() {
+        let name = sub_library_name(&library.build_depends[i].name, package);
+        let Some(at) = sub_libraries.iter().position(|(n, _)| n == name) else {
+            i += 1;
+            continue;
+        };
+        let (name, sub) = sub_libraries.swap_remove(at);
+        library
+            .build_depends
+            .retain(|d| sub_library_name(&d.name, package) != name);
+        // An empty list means the package's root, which has to be said once
+        // another component's directories join it.
+        if library.hs_source_dirs.is_empty() != sub.hs_source_dirs.is_empty() {
+            library.hs_source_dirs.push(".".to_string());
+        }
+        library.hs_source_dirs.extend(sub.hs_source_dirs);
+        library.other_modules.extend(sub.exposed_modules);
+        library.other_modules.extend(sub.other_modules);
+        library.build_depends.extend(sub.build_depends);
+        library.default_extensions.extend(sub.default_extensions);
+        library.other_extensions.extend(sub.other_extensions);
+        library.ghc_options.extend(sub.ghc_options);
+        library.cpp_options.extend(sub.cpp_options);
+        library.cc_options.extend(sub.cc_options);
+        library.c_sources.extend(sub.c_sources);
+        library.include_dirs.extend(sub.include_dirs);
+        library.includes.extend(sub.includes);
+        library.extra_libraries.extend(sub.extra_libraries);
+        library.extra_lib_dirs.extend(sub.extra_lib_dirs);
+        library.pkgconfig_depends.extend(sub.pkgconfig_depends);
+        library.build_tools.extend(sub.build_tools);
+        i = 0;
+    }
+    library.hs_source_dirs = std::mem::take(&mut library.hs_source_dirs)
+        .into_iter()
+        .fold(Vec::new(), |mut dirs, dir| {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+            dirs
+        });
 }
 
 /// Whether a (trimmed) line is a cabal conditional or brace, rather than a
@@ -479,7 +588,7 @@ fn flush_field(
         Section::TopLevel => {
             apply_top_level_field(info, &key, &value);
         }
-        Section::Library => {
+        Section::Library | Section::SubLibrary(_) => {
             apply_library_field(library, &key, &value);
         }
         Section::Executable(_) => {
@@ -670,6 +779,7 @@ fn frame_active(stack: &[CondFrame]) -> bool {
 /// given build context so that only the applicable branch contributes
 /// dependencies.
 pub fn parse_cabal_ctx(content: &str, ctx: &CabalContext) -> CabalFile {
+    let content = &*expand_common_stanzas(content);
     let mut result = CabalFile::default();
     // Package-local flag values, resolved up front so `flag(name)` conditions
     // can be evaluated. Unknown flags fall back to `true` inside `eval`. Most
@@ -699,6 +809,7 @@ pub fn parse_cabal_ctx(content: &str, ctx: &CabalContext) -> CabalFile {
     // `if flag(x) buildable: True else buildable: False`) contributes nothing.
     let mut pending_deps: Vec<Dependency> = Vec::new();
     let mut current_buildable = true;
+    let mut sub_libraries: HashMap<String, Vec<Dependency>> = HashMap::new();
 
     // Parse the buffered build-depends field into the component's pending list
     // (only when its conditional branch was taken).
@@ -717,9 +828,16 @@ pub fn parse_cabal_ctx(content: &str, ctx: &CabalContext) -> CabalFile {
     macro_rules! commit_component {
         () => {
             if current_buildable {
-                match current_section {
+                match &current_section {
                     Section::Library => result.library_deps.append(&mut pending_deps),
-                    Section::Executable(_) => result.executable_deps.append(&mut pending_deps),
+                    Section::SubLibrary(name) => sub_libraries
+                        .entry(name.clone())
+                        .or_default()
+                        .append(&mut pending_deps),
+                    Section::Executable(name) => {
+                        result.buildable_executables.push(name.clone());
+                        result.executable_deps.append(&mut pending_deps);
+                    }
                     _ => pending_deps.clear(),
                 }
             }
@@ -824,8 +942,10 @@ pub fn parse_cabal_ctx(content: &str, ctx: &CabalContext) -> CabalFile {
         }
 
         // Fields inside a library/executable component.
-        if matches!(current_section, Section::Library | Section::Executable(_))
-            && let Some((key, value)) = parse_field(line)
+        if matches!(
+            current_section,
+            Section::Library | Section::SubLibrary(_) | Section::Executable(_)
+        ) && let Some((key, value)) = parse_field(line)
         {
             let key = key.to_lowercase();
             if key == "build-depends" {
@@ -844,7 +964,44 @@ pub fn parse_cabal_ctx(content: &str, ctx: &CabalContext) -> CabalFile {
     flush_deps!();
     commit_component!();
     let _ = in_build_depends; // final flush clears it; value intentionally unused
+    if !sub_libraries.is_empty() {
+        for deps in [&mut result.library_deps, &mut result.executable_deps] {
+            *deps = expand_sub_libraries(deps, &result.name, &sub_libraries);
+        }
+    }
     result
+}
+
+/// The internal library of `package` that a dependency names, if it names one:
+/// `attoparsec-internal`, or `attoparsec:attoparsec-internal`.
+fn sub_library_name<'a>(dep: &'a str, package: &str) -> &'a str {
+    dep.strip_prefix(package)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .unwrap_or(dep)
+}
+
+/// `deps` with each dependency on an internal library replaced by what that
+/// library itself depends on: it is part of the package, not on Hackage.
+fn expand_sub_libraries(
+    deps: &[Dependency],
+    package: &str,
+    sub_libraries: &HashMap<String, Vec<Dependency>>,
+) -> Vec<Dependency> {
+    let mut expanded = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    let mut pending: Vec<&Dependency> = deps.iter().rev().collect();
+    while let Some(dep) = pending.pop() {
+        match sub_libraries.get_key_value(sub_library_name(&dep.name, package)) {
+            Some((name, inner)) => {
+                if !seen.contains(&name.as_str()) {
+                    seen.push(name);
+                    pending.extend(inner.iter().rev());
+                }
+            }
+            None => expanded.push(dep.clone()),
+        }
+    }
+    expanded
 }
 
 /// Pre-scan a `.cabal` file for `flag` stanzas and their default values.
@@ -889,7 +1046,8 @@ fn parse_flag_defaults(content: &str) -> HashMap<String, bool> {
 enum Section {
     TopLevel,
     Library,
-    #[allow(dead_code)] // Name stored for future use
+    /// `library name`: an internal library of the package.
+    SubLibrary(String),
     Executable(String),
     TestSuite(String),
     CustomSetup,
@@ -901,6 +1059,10 @@ fn parse_section_header(line: &str) -> Option<Section> {
 
     if lower == "library" {
         return Some(Section::Library);
+    }
+
+    if lower.starts_with("library ") && !lower.contains(':') {
+        return Some(Section::SubLibrary(line[8..].trim().to_string()));
     }
 
     if lower == "custom-setup" {
@@ -1048,6 +1210,50 @@ fn parse_single_dependency(s: &str) -> Option<Dependency> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const INTERNAL_LIBRARY: &str = "name: atto\nversion: 1\n\
+        library atto-internal\n  hs-source-dirs: internal\n  build-depends: base, array\n  exposed-modules: Atto.Buffer\n\
+        library\n  build-depends: base, text, atto-internal\n  exposed-modules: Atto\n";
+
+    #[test]
+    fn test_internal_library_is_part_of_the_package() {
+        let deps = parse_cabal(INTERNAL_LIBRARY).library_deps;
+        let names: Vec<&str> = deps.iter().map(|d| d.name.as_str()).collect();
+        assert!(names.contains(&"array") && names.contains(&"text"));
+        assert!(!names.contains(&"atto-internal"));
+
+        let library = parse_cabal_full(INTERNAL_LIBRARY).library.unwrap();
+        assert_eq!(library.hs_source_dirs, vec![".", "internal"]);
+        assert_eq!(library.exposed_modules, vec!["Atto"]);
+        assert_eq!(library.other_modules, vec!["Atto.Buffer"]);
+        assert!(
+            library
+                .build_depends
+                .iter()
+                .all(|d| d.name != "atto-internal")
+        );
+    }
+
+    #[test]
+    fn test_common_stanzas_reach_the_components_that_import_them() {
+        let cabal = "name: x\nversion: 1\ncommon lang\n  default-extensions: CPP\n\
+            common shared\n  import: lang\n  build-depends:\n    base,\n    text\n\
+            library\n  import: shared\n  exposed-modules: X\n";
+        let deps = parse_cabal(cabal).library_deps;
+        assert_eq!(deps.len(), 2);
+        let library = parse_cabal_full(cabal).library.unwrap();
+        assert_eq!(library.default_extensions, vec!["CPP"]);
+        assert_eq!(library.build_depends.len(), 2);
+        assert_eq!(library.exposed_modules, vec!["X"]);
+    }
+
+    #[test]
+    fn test_unbuildable_executables_are_not_listed() {
+        let cabal = "name: x\nversion: 1\nflag bench\n  default: False\n\
+            executable demo\n  if !flag(bench)\n    buildable: False\n  main-is: demo.hs\n\
+            executable x\n  main-is: Main.hs\n";
+        assert_eq!(parse_cabal(cabal).buildable_executables, vec!["x"]);
+    }
 
     fn names(deps: &[Dependency]) -> Vec<String> {
         deps.iter().map(|d| d.name.clone()).collect()
