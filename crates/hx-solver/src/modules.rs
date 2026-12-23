@@ -190,20 +190,8 @@ pub fn parse_imports(source: &str) -> Vec<String> {
     let mut imports = Vec::new();
     let source = strip_block_comments(source);
 
-    let mut comment_depth = 0usize;
-
     for line in source.lines() {
         let trimmed = line.trim();
-
-        // Skip block comments, which show imports in examples (QuickCheck's
-        // module documentation imports QuickCheck).
-        let in_comment = comment_depth > 0;
-        if in_comment || trimmed.starts_with("{-") {
-            let opened = trimmed.matches("{-").count();
-            let closed = trimmed.matches("-}").count();
-            comment_depth = (comment_depth + opened).saturating_sub(closed);
-            continue;
-        }
 
         // Skip comments
         if trimmed.starts_with("--") {
@@ -421,7 +409,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_imports_skips_block_comments() {
+    fn test_parse_imports_around_block_comments() {
         let source = r#"module Data.Functor.Classes.Generic where
 import Data.Functor.Classes.Generic.Internal
 {- $example
