@@ -37,7 +37,12 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub fn install_crypto_provider() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
+        // rustls deprecates `ring` because it has no post-quantum key
+        // exchange. It stays on purpose: the alternative, aws-lc-rs, is the C
+        // library the cross-compiled release targets cannot easily build.
+        //
         // Err means a provider is already installed, which is all we need.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }

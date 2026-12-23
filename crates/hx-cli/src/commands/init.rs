@@ -360,9 +360,5 @@ fn is_valid_package_name(name: &str) -> bool {
     }
 
     // Can't end with a hyphen
-    if name.ends_with('-') {
-        return false;
-    }
-
-    true
+    !name.ends_with('-')
 }
