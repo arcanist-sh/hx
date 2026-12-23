@@ -2,7 +2,7 @@
 
 ## General
 
-- Use Rust 1.99.1 (edition 2024; MSRV 1.96)
+- Use Rust 1.100.1 (edition 2024; MSRV 1.96)
 - Run `cargo fmt` before committing
 - All code must pass `cargo clippy -- -D warnings`
 - Prefer explicit error handling over `.unwrap()` in library code
