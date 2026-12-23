@@ -1,13 +1,6 @@
 <div align="center">
 
-<a href="https://arcanist.sh/hx/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/static/hx-lockup-dark.svg">
-    <img src=".github/static/hx-lockup.svg" alt="hx" height="72">
-  </picture>
-</a>
-
-<h3>The whole Haskell toolchain. One fast binary.</h3>
+<a href="https://arcanist.sh/hx/"><img src=".github/static/hx-banner.png" alt="hx: the whole Haskell toolchain. One fast binary. Installs GHC and Cabal, hash-pinned lockfiles, 5.6× faster cold builds, MCP for agents."></a>
 
 <p>
   <a href="https://github.com/arcanist-sh/hx/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/arcanist-sh/hx?color=179299&label=release&style=flat-square"></a>
@@ -37,6 +30,8 @@ curl -fsSL https://arcanist.sh/hx/install.sh | sh
 hx init my-app && cd my-app
 hx run
 ```
+
+<p align="center"><img src=".github/static/hx-session.png" alt="A terminal session with hx 0.11.0: hx init shapes, hx add containers, hx build (built in 2.2 s), hx run printing the program's output, and hx lock creating hx.lock with 9 packages." width="760"></p>
 
 ## Six tools, one interface
 
