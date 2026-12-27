@@ -1365,7 +1365,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hx-bhc"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "hx-cache",
@@ -1386,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "hx-cabal"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "hx-cache",
@@ -1408,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "hx-cache"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "directories",
  "hx-core",
@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "hx-cli"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1472,7 +1472,7 @@ dependencies = [
 
 [[package]]
 name = "hx-compiler"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "hx-ui",
@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "hx-config"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "glob",
  "hx-cache",
@@ -1498,7 +1498,7 @@ dependencies = [
 
 [[package]]
 name = "hx-core"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -1516,7 +1516,7 @@ dependencies = [
 
 [[package]]
 name = "hx-doctor"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "hx-config",
  "hx-core",
@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "hx-lock"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "hx-core",
@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "hx-ls"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "dashmap 6.2.1",
@@ -1568,7 +1568,7 @@ dependencies = [
 
 [[package]]
 name = "hx-plugins"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "directories",
@@ -1588,7 +1588,7 @@ dependencies = [
 
 [[package]]
 name = "hx-registry"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "hx-cache",
  "hx-config",
@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "hx-solver"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -1630,7 +1630,7 @@ dependencies = [
 
 [[package]]
 name = "hx-telemetry"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "hx-core",
@@ -1641,7 +1641,7 @@ dependencies = [
 
 [[package]]
 name = "hx-toolchain"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -1665,7 +1665,7 @@ dependencies = [
 
 [[package]]
 name = "hx-ui"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "console",
  "hx-core",
@@ -1675,7 +1675,7 @@ dependencies = [
 
 [[package]]
 name = "hx-warnings"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anstream",
  "owo-colors",
