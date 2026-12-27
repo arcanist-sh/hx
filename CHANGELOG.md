@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-28
+
+### Added
+- bhc builds get the version macros that cabal gives GHC. hx passes
+  `-DVERSION_<pkg>` and `-DMIN_VERSION_<pkg>(a,b,c)` for every package in the
+  build plan that bhc does not provide itself, and each dependency's
+  `cpp-options`, to dependencies and the project alike. Without them
+  `#if MIN_VERSION_exceptions(0,10,6)` read the undefined macro as 0 and
+  selected the code for old releases. Needs bhc 0.2.35 or later.
+- `stm` is a package bhc provides. bhc 0.2.33 and later bundle their own stm
+  library, and the Hackage package cannot build with bhc, so hx no longer
+  fetches and builds it for a bhc build.
+
 ### Fixed
 - `hx lock` no longer writes a lockfile whose versions do not go together.
   When a version conflicted with one selected earlier, the resolver undid
@@ -40,7 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bhc builds compile the modules the `.cabal` file declares and what they
   import, not every file under the source directories (`Setup.hs`, tests);
   a library-only package is no longer linked on the `--native` path; and
-  GHC's boot packages that bhc does not bundle (`time`, `stm`) are fetched
+  GHC's boot packages that bhc does not bundle (such as `time`) are fetched
   and built instead of failing with "package not fetched".
 - A locked build pins each package's flags in every scope, as it already
   pinned versions. Pinned only at the top level, a flag was chosen afresh in a
@@ -48,6 +61,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `pretty-simple` failed to build after `hx lock`, because `directory`'s
   `os-string` flag and the pinned `filepath` disagreed. Broken since 0.11.0,
   which applied `hx.lock` to `hx build`.
+- `hx lock` resolves against the package instances GHC has installed. GHC
+  9.14 installs `array-0.5.8.0` built against `base-4.22`, while every `array`
+  release on Hackage requires `base < 4.22`, so any plan that needed `array`
+  failed on 9.14 with a version conflict for `base`. Selecting the installed
+  version now uses the installed instance without checking its Hackage bounds
+  again, as cabal does.
+  ([#83](https://github.com/arcanist-sh/hx/issues/83))
+- A native build (`--native`) orders a package's modules by the imports of the
+  files they `#include` as well (os-string's `Posix.hs` and `Windows.hs`
+  include `Common.hs`), and ignores imports shown inside `{- ... -}` block
+  comments. A Haddock example in `transformers-compat` read as the module
+  importing itself, and the build failed with a dependency cycle.
+- Reading a package's `.cabal` file handles internal libraries, `common`
+  stanzas and executables marked `buildable: False`.
+- The Nix flake builds with current nixpkgs: it gives `zstd-sys` the system
+  `libzstd`, which the build looks for through pkg-config.
+
+### Security
+- Dependencies are updated for the RustSec advisories published since 0.11.0:
+  `cookie` (RUSTSEC-2026-0594), `curve25519-dalek` (RUSTSEC-2026-0620; the 4.x
+  copy leaves the tree with `self_update` 1.3.4), `serde_json`
+  (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659), `ctutils`
+  (RUSTSEC-2026-0385), `rustls-webpki` (RUSTSEC-2026-0382), `webpki-roots`
+  (RUSTSEC-2026-0381) and `webpki-root-certs` (RUSTSEC-2026-0383).
+
+### Internal
+- hx is built with Rust 1.100.1; the minimum supported Rust version stays
+  1.96. `notify` 9 and refreshed dependencies.
 
 ## [0.11.0] - 2026-10-20
 
@@ -818,7 +859,8 @@ See the 0.7.11–0.7.16 entries below for full detail.
 - Integration test infrastructure with assert_cmd
 - CI/CD with GitHub Actions (Linux, macOS, Windows)
 
-[Unreleased]: https://github.com/arcanist-sh/hx/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/arcanist-sh/hx/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/arcanist-sh/hx/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/arcanist-sh/hx/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/arcanist-sh/hx/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/arcanist-sh/hx/compare/v0.9.3...v0.10.0
