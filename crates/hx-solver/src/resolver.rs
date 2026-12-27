@@ -2,11 +2,14 @@
 //!
 //! This implements a modular constraint satisfaction solver that resolves
 //! package dependencies by exploring version choices and backtracking
-//! when conflicts are found.
+//! when conflicts are found. A plan it returns meets every requirement it
+//! came across: each selected version is one that all the packages selected
+//! with it allow.
 
-use crate::package::{Dependency, InstallPlan, PackageIndex, ResolvedPackage};
+use crate::package::{Dependency, InstallPlan, Package, PackageIndex, ResolvedPackage};
 use crate::version::{Version, VersionConstraint};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use tracing::{debug, trace};
 
 /// Error type for resolution failures.
@@ -78,7 +81,7 @@ pub fn is_ghc_builtin(name: &str) -> bool {
 /// Configuration for the resolver.
 #[derive(Debug, Clone)]
 pub struct ResolverConfig {
-    /// Maximum number of backtracking attempts before giving up
+    /// Maximum number of versions to try before giving up
     pub max_attempts: usize,
     /// Prefer newer versions over older ones
     pub prefer_newest: bool,
@@ -132,82 +135,229 @@ impl<'a> Resolver<'a> {
         root: &str,
         constraint: &VersionConstraint,
     ) -> Result<InstallPlan, ResolveError> {
-        let mut state = ResolverState::new(self.config.max_attempts);
-
-        // Add the root dependency
-        state.add_requirement(root.to_string(), constraint.clone(), None);
-
-        // Copy installed packages to selected
-        for (name, version) in &self.config.installed {
-            state.selected.insert(name.clone(), version.clone());
-        }
-
-        // Run the resolution
-        self.resolve_loop(&mut state)?;
-
-        // Build the install plan
-        Ok(state.to_install_plan(self.index))
+        self.resolve_all(&[Dependency::with_constraint(root, constraint.clone())])
     }
 
     /// Resolve multiple root dependencies.
     pub fn resolve_all(&self, deps: &[Dependency]) -> Result<InstallPlan, ResolveError> {
-        let mut state = ResolverState::new(self.config.max_attempts);
+        let mut search = Search {
+            index: self.index,
+            config: &self.config,
+            // Installed packages are selected from the start.
+            selected: self.config.installed.clone(),
+            attempts: 0,
+        };
+        let roots = deps
+            .iter()
+            .map(|dep| {
+                Rc::new(Requirement {
+                    package: dep.name.clone(),
+                    constraint: dep.constraint.clone(),
+                    parent: None,
+                })
+            })
+            .collect();
 
-        // Add all root dependencies
-        for dep in deps {
-            state.add_requirement(dep.name.clone(), dep.constraint.clone(), None);
+        search.solve(roots)?;
+        Ok(search.to_install_plan())
+    }
+}
+
+/// A requirement on a package: the versions it may have, and who asks.
+#[derive(Debug)]
+struct Requirement {
+    package: String,
+    constraint: VersionConstraint,
+    /// The selected package that depends on it; `None` for a root dependency.
+    parent: Option<String>,
+}
+
+/// Selected versions that cannot go together.
+#[derive(Debug)]
+struct Conflict {
+    /// The packages whose selected versions take part. Another version of a
+    /// package that is not among them cannot resolve the conflict.
+    packages: BTreeSet<String>,
+    /// What to report if no other version of them resolves it.
+    error: ResolveError,
+}
+
+/// A package that needs a version, and the versions still to try.
+struct Choice<'a> {
+    /// The requirement that brought the package up.
+    req: Rc<Requirement>,
+    /// The other requirements on the package that were pending then.
+    others: Vec<Rc<Requirement>>,
+    package: &'a Package,
+    /// The versions that these requirements allow and that are still to
+    /// try, the preferred one first.
+    candidates: std::vec::IntoIter<&'a Version>,
+    /// What was pending when the package came up, `others` included.
+    pending: Vec<Rc<Requirement>>,
+    /// The packages that the versions tried so far conflicted with.
+    conflicting: BTreeSet<String>,
+    /// Why the first, preferred version failed.
+    first_error: Option<ResolveError>,
+}
+
+impl Choice<'_> {
+    /// The conflict that remains when no version fits: what the versions
+    /// conflicted with and what restricted the choice cannot go together.
+    fn exhausted(self) -> Conflict {
+        let name = &self.req.package;
+        let requirements = || std::iter::once(&self.req).chain(&self.others);
+
+        let mut packages = self.conflicting;
+        packages.remove(name);
+        packages.extend(requirements().filter_map(|r| r.parent.clone()));
+
+        let error = match self.first_error {
+            Some(error) => error,
+            // The requirements allowed no version to begin with.
+            None => {
+                let mut constraints: Vec<&VersionConstraint> = Vec::new();
+                for requirement in requirements() {
+                    if !constraints.contains(&&requirement.constraint) {
+                        constraints.push(&requirement.constraint);
+                    }
+                }
+                let constraint = constraints
+                    .into_iter()
+                    .cloned()
+                    .reduce(VersionConstraint::and)
+                    .unwrap_or(VersionConstraint::Any);
+                debug!("No matching version for {} {}", name, constraint);
+                ResolveError::NoMatchingVersion {
+                    package: name.clone(),
+                    constraint,
+                    available: self
+                        .package
+                        .versions_descending()
+                        .iter()
+                        .map(|v| v.to_string())
+                        .collect(),
+                }
+            }
+        };
+        Conflict { packages, error }
+    }
+}
+
+/// What meeting the pending requirements comes to.
+enum Outcome<'a> {
+    /// All of them are met.
+    Done,
+    /// A package needs a version.
+    Choose(Choice<'a>),
+    /// One of them does not allow the version selected for its package.
+    Conflict(Conflict),
+}
+
+/// The next step of the search.
+enum Step {
+    /// Meet these requirements.
+    Meet(Vec<Rc<Requirement>>),
+    /// Change a choice that takes part in this conflict.
+    Resolve(Conflict),
+}
+
+/// A depth-first search for a version of every required package.
+struct Search<'a> {
+    index: &'a PackageIndex,
+    config: &'a ResolverConfig,
+    /// The version selected for each package so far.
+    selected: HashMap<String, Version>,
+    /// Number of versions tried.
+    attempts: usize,
+}
+
+impl<'a> Search<'a> {
+    /// Select versions until `roots` and the dependencies of every selected
+    /// version are met.
+    ///
+    /// Each choice of a version keeps what was pending when it was made, so
+    /// when a version fails nothing that was required is lost: the next
+    /// version, or an earlier choice, meets the same requirements again.
+    /// Dropping the requirement that failed and carrying on with the rest
+    /// would return versions that do not go together (`directory-1.3.11.1`,
+    /// which needs `filepath >= 1.5`, beside `filepath-1.4.301.0`), and a
+    /// build with such a lockfile fails in cabal.
+    ///
+    /// A conflict names the packages whose versions take part in it. A
+    /// choice that is not among them is given up without trying its other
+    /// versions, which could not help. When no version of a package is
+    /// left, the packages that restricted the choice join the conflict.
+    fn solve(&mut self, roots: Vec<Rc<Requirement>>) -> Result<(), ResolveError> {
+        // The choices that can still change, the latest last.
+        let mut choices: Vec<Choice<'a>> = Vec::new();
+        let mut step = Step::Meet(roots);
+        loop {
+            step = match step {
+                Step::Meet(pending) => match self.next_choice(pending)? {
+                    Outcome::Done => return Ok(()),
+                    Outcome::Choose(choice) => self.try_next_version(choice, &mut choices)?,
+                    Outcome::Conflict(conflict) => Step::Resolve(conflict),
+                },
+                Step::Resolve(conflict) => {
+                    let Some(mut choice) = choices.pop() else {
+                        // No choice is left that could resolve it.
+                        return Err(conflict.error);
+                    };
+                    self.selected.remove(&choice.req.package);
+                    if conflict.packages.contains(&choice.req.package) {
+                        debug!("Backtracking: undoing choice for {}", choice.req.package);
+                        choice.conflicting.extend(conflict.packages);
+                        if choice.first_error.is_none() {
+                            choice.first_error = Some(conflict.error);
+                        }
+                        self.try_next_version(choice, &mut choices)?
+                    } else {
+                        // This package has no part in the conflict, so no
+                        // other version of it resolves it: an earlier choice
+                        // has to change.
+                        debug!("Backjumping over {}", choice.req.package);
+                        Step::Resolve(conflict)
+                    }
+                }
+            };
         }
-
-        // Copy installed packages
-        for (name, version) in &self.config.installed {
-            state.selected.insert(name.clone(), version.clone());
-        }
-
-        // Run the resolution
-        self.resolve_loop(&mut state)?;
-
-        Ok(state.to_install_plan(self.index))
     }
 
-    /// Main resolution loop with backtracking.
-    fn resolve_loop(&self, state: &mut ResolverState) -> Result<(), ResolveError> {
-        while let Some(req) = state.next_requirement() {
-            state.attempts += 1;
-            if state.attempts > state.max_attempts {
-                return Err(ResolveError::Exhausted {
-                    attempts: state.attempts,
-                });
-            }
+    /// Take requirements off `pending`, the last first, until one is on a
+    /// package that needs a version. The dependencies of a package are so
+    /// met before what was pending when it was selected.
+    fn next_choice(&self, mut pending: Vec<Rc<Requirement>>) -> Result<Outcome<'a>, ResolveError> {
+        let index = self.index;
 
+        let (req, package) = loop {
+            let Some(req) = pending.pop() else {
+                return Ok(Outcome::Done);
+            };
             trace!("Resolving requirement: {} {}", req.package, req.constraint);
 
-            // Check if already selected
-            if let Some(selected_version) = state.selected.get(&req.package).cloned() {
-                // Verify the selected version satisfies this constraint
-                if !req.constraint.matches(&selected_version) {
-                    debug!(
-                        "Conflict: {} {} doesn't satisfy {}",
-                        req.package, selected_version, req.constraint
-                    );
-
-                    // Try to backtrack
-                    if !self.backtrack(state) {
-                        let required_by = req
-                            .parent
-                            .clone()
-                            .map(|p| vec![p])
-                            .unwrap_or_else(|| vec!["(root)".to_string()]);
-                        return Err(ResolveError::VersionConflict {
-                            package: req.package,
-                            required: req.constraint,
-                            selected: selected_version,
-                            required_by,
-                        });
-                    }
+            // A selected package is not chosen again, which also ends a
+            // dependency cycle.
+            if let Some(selected) = self.selected.get(&req.package) {
+                if req.constraint.matches(selected) {
                     continue;
                 }
-                // Already selected and satisfies constraint, continue
-                continue;
+                debug!(
+                    "Conflict: {} {} doesn't satisfy {}",
+                    req.package, selected, req.constraint
+                );
+                let mut packages = BTreeSet::from([req.package.clone()]);
+                packages.extend(req.parent.clone());
+                return Ok(Outcome::Conflict(Conflict {
+                    packages,
+                    error: ResolveError::VersionConflict {
+                        package: req.package.clone(),
+                        required: req.constraint.clone(),
+                        selected: selected.clone(),
+                        required_by: vec![
+                            req.parent.clone().unwrap_or_else(|| "(root)".to_string()),
+                        ],
+                    },
+                }));
             }
 
             // GHC-bundled, non-reinstallable packages that weren't seeded with
@@ -218,232 +368,102 @@ impl<'a> Resolver<'a> {
                 continue;
             }
 
-            // Find matching versions
-            let package = match self.index.get_package(&req.package) {
-                Some(p) => p,
-                None => {
-                    // A project's own (root) dependency that isn't on Hackage is
-                    // a real error — most likely a typo.
-                    if req.parent.is_none() {
-                        return Err(ResolveError::PackageNotFound {
-                            name: req.package.clone(),
-                        });
-                    }
-                    // Transitive deps can come from `.cabal` conditionals/flags
-                    // this parser doesn't evaluate — e.g. the `unbuildable`
-                    // sentinel used in an `else` branch to disable a component.
-                    // Skip rather than aborting the whole resolution.
-                    debug!(
-                        "Skipping unresolvable transitive dependency '{}' (from {:?})",
-                        req.package, req.parent
-                    );
-                    continue;
-                }
-            };
-
-            let mut candidates = package.matching_versions(&req.constraint);
-
-            if candidates.is_empty() {
-                // No matching version - try backtracking
-                debug!("No matching version for {} {}", req.package, req.constraint);
-
-                if !self.backtrack(state) {
-                    let available = package
-                        .versions_descending()
-                        .iter()
-                        .map(|v| v.to_string())
-                        .collect();
-                    return Err(ResolveError::NoMatchingVersion {
-                        package: req.package,
-                        constraint: req.constraint,
-                        available,
+            match index.get_package(&req.package) {
+                Some(package) => break (req, package),
+                // A project's own (root) dependency that isn't on Hackage is
+                // a real error — most likely a typo.
+                None if req.parent.is_none() => {
+                    return Err(ResolveError::PackageNotFound {
+                        name: req.package.clone(),
                     });
                 }
-                continue;
+                // Transitive deps can come from `.cabal` conditionals/flags
+                // this parser doesn't evaluate — e.g. the `unbuildable`
+                // sentinel used in an `else` branch to disable a component.
+                // Skip rather than aborting the whole resolution.
+                None => debug!(
+                    "Skipping unresolvable transitive dependency '{}' (from {:?})",
+                    req.package, req.parent
+                ),
             }
+        };
 
-            // Sort by preference (newest first if prefer_newest)
-            if !self.config.prefer_newest {
-                candidates.reverse();
-            }
-
-            // Create a choice point and select the first candidate
-            let version = candidates[0].clone();
-            let alternatives: Vec<Version> = candidates[1..].iter().map(|v| (*v).clone()).collect();
-
-            state.make_choice(&req.package, version.clone(), alternatives);
-
-            debug!("Selected {} {}", req.package, version);
-
-            // Add dependencies of the selected version. Cycles in package
-            // metadata are absorbed naturally: a dependency that is already
-            // selected hits the "already selected" branch above and is skipped,
-            // so there is no infinite loop to guard against, and `max_attempts`
-            // bounds pathological cases. (The previous explicit check compared
-            // against a flat *selection log* as if it were a DFS path, so any
-            // diamond — e.g. `deepseq` depending on both `array` and `text`,
-            // with `text` also depending on `array` — was flagged as a false
-            // cycle.)
-            if self.config.installed_instances.get(&req.package) == Some(&version) {
-                debug!(
-                    "Using the installed instance of {} {}; its dependencies are installed",
-                    req.package, version
-                );
-                continue;
-            }
-            if let Some(pv) = package.get_version(&version) {
-                for dep in &pv.dependencies {
-                    state.add_requirement(
-                        dep.name.clone(),
-                        dep.constraint.clone(),
-                        Some(&req.package),
-                    );
-                }
-            }
+        // Requirements on this package that are still pending restrict the
+        // choice too.
+        let others: Vec<Rc<Requirement>> = pending
+            .iter()
+            .filter(|other| other.package == req.package)
+            .cloned()
+            .collect();
+        let mut candidates: Vec<&'a Version> = package
+            .matching_versions(&req.constraint)
+            .into_iter()
+            .filter(|version| others.iter().all(|other| other.constraint.matches(version)))
+            .collect();
+        // Newest first, unless the oldest is preferred.
+        if !self.config.prefer_newest {
+            candidates.reverse();
         }
 
-        Ok(())
-    }
-
-    /// Attempt to backtrack to a previous choice point.
-    fn backtrack(&self, state: &mut ResolverState) -> bool {
-        while let Some(choice) = state.choices.pop() {
-            debug!("Backtracking: undoing choice for {}", choice.package);
-
-            // Undo the selection
-            state.selected.remove(&choice.package);
-
-            // Remove any requirements added after this choice
-            state.pending.retain(|r| r.depth <= choice.depth);
-
-            // Try the next alternative
-            if !choice.alternatives.is_empty() {
-                let next_version = choice.alternatives[0].clone();
-                let remaining: Vec<Version> = choice.alternatives[1..].to_vec();
-
-                // Re-add the requirement
-                state.add_requirement(
-                    choice.package.clone(),
-                    VersionConstraint::Exact(next_version),
-                    choice.parent.as_deref(),
-                );
-
-                // Save new choice point if there are more alternatives
-                if !remaining.is_empty() {
-                    let pkg_name = choice.package.clone();
-                    let version = state.selected.get(&pkg_name).cloned().unwrap_or_default();
-                    state.choices.push(ChoicePoint {
-                        package: choice.package,
-                        version,
-                        alternatives: remaining,
-                        depth: choice.depth,
-                        parent: choice.parent,
-                    });
-                }
-
-                return true;
-            }
-        }
-
-        false
-    }
-}
-
-/// A pending requirement to resolve.
-#[derive(Debug, Clone)]
-struct Requirement {
-    package: String,
-    constraint: VersionConstraint,
-    #[allow(dead_code)] // Useful for debugging resolution paths
-    parent: Option<String>,
-    depth: usize,
-}
-
-/// A choice point for backtracking.
-#[derive(Debug, Clone)]
-struct ChoicePoint {
-    package: String,
-    #[allow(dead_code)] // Stored for potential rollback debugging
-    version: Version,
-    alternatives: Vec<Version>,
-    depth: usize,
-    parent: Option<String>,
-}
-
-impl Default for Version {
-    fn default() -> Self {
-        Version::new(vec![0])
-    }
-}
-
-/// Internal state of the resolver.
-struct ResolverState {
-    /// Pending requirements to process
-    pending: Vec<Requirement>,
-    /// Selected versions
-    selected: HashMap<String, Version>,
-    /// Choice points for backtracking
-    choices: Vec<ChoicePoint>,
-    /// Current resolution depth
-    depth: usize,
-    /// Number of attempts made
-    attempts: usize,
-    /// Maximum attempts allowed
-    max_attempts: usize,
-}
-
-impl ResolverState {
-    fn new(max_attempts: usize) -> Self {
-        Self {
-            pending: Vec::new(),
-            selected: HashMap::new(),
-            choices: Vec::new(),
-            depth: 0,
-            attempts: 0,
-            max_attempts,
-        }
-    }
-
-    fn add_requirement(
-        &mut self,
-        package: String,
-        constraint: VersionConstraint,
-        parent: Option<&str>,
-    ) {
-        self.pending.push(Requirement {
+        Ok(Outcome::Choose(Choice {
+            req,
+            others,
             package,
-            constraint,
-            parent: parent.map(|s| s.to_string()),
-            depth: self.depth,
-        });
+            candidates: candidates.into_iter(),
+            pending,
+            conflicting: BTreeSet::new(),
+            first_error: None,
+        }))
     }
 
-    fn next_requirement(&mut self) -> Option<Requirement> {
-        self.pending.pop()
-    }
-
-    fn make_choice(&mut self, package: &str, version: Version, alternatives: Vec<Version>) {
-        self.selected.insert(package.to_string(), version.clone());
-        self.depth += 1;
-
-        if !alternatives.is_empty() {
-            self.choices.push(ChoicePoint {
-                package: package.to_string(),
-                version,
-                alternatives,
-                depth: self.depth,
-                parent: None,
+    /// Select the next version of `choice` and say what is pending then, or
+    /// what conflict remains when it has no version left.
+    fn try_next_version(
+        &mut self,
+        mut choice: Choice<'a>,
+        choices: &mut Vec<Choice<'a>>,
+    ) -> Result<Step, ResolveError> {
+        let Some(version) = choice.candidates.next() else {
+            return Ok(Step::Resolve(choice.exhausted()));
+        };
+        self.attempts += 1;
+        if self.attempts > self.config.max_attempts {
+            return Err(ResolveError::Exhausted {
+                attempts: self.attempts,
             });
         }
+        let name = &choice.req.package;
+        debug!("Selected {} {}", name, version);
+
+        let mut pending = choice.pending.clone();
+        if self.config.installed_instances.get(name) == Some(version) {
+            debug!(
+                "Using the installed instance of {} {}; its dependencies are installed",
+                name, version
+            );
+        } else if let Some(pv) = choice.package.get_version(version) {
+            pending.extend(pv.dependencies.iter().map(|dep| {
+                Rc::new(Requirement {
+                    package: dep.name.clone(),
+                    constraint: dep.constraint.clone(),
+                    parent: Some(name.clone()),
+                })
+            }));
+        }
+
+        self.selected.insert(name.clone(), version.clone());
+        choices.push(choice);
+        Ok(Step::Meet(pending))
     }
 
-    fn to_install_plan(&self, index: &PackageIndex) -> InstallPlan {
+    /// The selected packages, each after its dependencies.
+    fn to_install_plan(&self) -> InstallPlan {
         let mut plan = InstallPlan::new();
         let mut visited = HashSet::new();
 
         // Build plan in dependency order using DFS
         for (name, version) in &self.selected {
-            self.add_to_plan_recursive(name, version, index, &mut plan, &mut visited);
+            self.add_to_plan_recursive(name, version, &mut plan, &mut visited);
         }
 
         plan
@@ -453,7 +473,6 @@ impl ResolverState {
         &self,
         name: &str,
         version: &Version,
-        index: &PackageIndex,
         plan: &mut InstallPlan,
         visited: &mut HashSet<String>,
     ) {
@@ -464,10 +483,10 @@ impl ResolverState {
 
         // Get dependencies and add them first
         let mut dep_names = Vec::new();
-        if let Some(pv) = index.get_package_version(name, version) {
+        if let Some(pv) = self.index.get_package_version(name, version) {
             for dep in &pv.dependencies {
                 if let Some(dep_version) = self.selected.get(&dep.name) {
-                    self.add_to_plan_recursive(&dep.name, dep_version, index, plan, visited);
+                    self.add_to_plan_recursive(&dep.name, dep_version, plan, visited);
                     dep_names.push(dep.name.clone());
                 }
             }
@@ -478,6 +497,12 @@ impl ResolverState {
             version: version.clone(),
             dependencies: dep_names,
         });
+    }
+}
+
+impl Default for Version {
+    fn default() -> Self {
+        Version::new(vec![0])
     }
 }
 
@@ -644,6 +669,346 @@ mod tests {
         let resolver = Resolver::with_config(&index, config);
         let plan = resolver.resolve("stm", &VersionConstraint::Any).unwrap();
         assert_eq!(plan.get_version("array").unwrap().to_string(), "0.5.8.0");
+    }
+
+    fn add(index: &mut PackageIndex, name: &str, version: &str, deps: &[(&str, &str)]) {
+        let mut pv = PackageVersion::new(name, version.parse().unwrap());
+        for (dep, constraint) in deps {
+            pv.add_dependency(Dependency::with_constraint(
+                *dep,
+                crate::version::parse_constraint(constraint).unwrap(),
+            ));
+        }
+        index.add_package_version(pv);
+    }
+
+    /// The first requirement that `versions` does not meet, if any: one of
+    /// `roots`, or a dependency of one of the versions.
+    fn unmet(
+        index: &PackageIndex,
+        roots: &[Dependency],
+        versions: &HashMap<String, Version>,
+    ) -> Option<String> {
+        let check = |by: &str, dep: &Dependency| match versions.get(&dep.name) {
+            Some(version) if dep.matches(version) => None,
+            Some(version) => Some(format!(
+                "{by} needs {} {}, but the plan has {} {version}",
+                dep.name, dep.constraint, dep.name
+            )),
+            None => Some(format!("{by} needs {}, which is not in the plan", dep.name)),
+        };
+        roots
+            .iter()
+            .find_map(|dep| check("the project", dep))
+            .or_else(|| {
+                versions.iter().find_map(|(name, version)| {
+                    let pv = index.get_package_version(name, version)?;
+                    pv.dependencies
+                        .iter()
+                        .find_map(|dep| check(&format!("{name} {version}"), dep))
+                })
+            })
+    }
+
+    fn versions_of(plan: &InstallPlan) -> HashMap<String, Version> {
+        plan.packages
+            .iter()
+            .map(|package| (package.name.clone(), package.version.clone()))
+            .collect()
+    }
+
+    /// Every dependency of every package in `plan` is in the plan, at a
+    /// version the dependency allows.
+    fn assert_consistent(index: &PackageIndex, plan: &InstallPlan) {
+        if let Some(problem) = unmet(index, &[], &versions_of(plan)) {
+            panic!("{problem}");
+        }
+    }
+
+    /// The versions that met in a lockfile for `pretty-simple` (through
+    /// `optparse-applicative` and `process`), as the resolver sees them:
+    /// `process`, `unix` and `file-io` with `filepath < 1.5`, and a
+    /// `directory` that needs `filepath >= 1.5` from 1.3.11 on.
+    fn index_with_filepath_split() -> PackageIndex {
+        let mut index = PackageIndex::new();
+        add(&mut index, "filepath", "1.4.301.0", &[]);
+        add(
+            &mut index,
+            "filepath",
+            "1.5.5.0",
+            &[("os-string", ">= 2.0.1")],
+        );
+        add(&mut index, "os-string", "2.0.10", &[]);
+        add(&mut index, "os-string", "2.0.11", &[]);
+        let old_filepath = ("filepath", ">= 1.4.100 && < 1.5");
+        add(&mut index, "file-io", "0.2.1", &[old_filepath]);
+        add(&mut index, "unix", "2.8.8.0", &[old_filepath]);
+        add(
+            &mut index,
+            "directory",
+            "1.3.10.1",
+            &[("file-io", ">= 0.1.4"), ("unix", ">= 2.8"), old_filepath],
+        );
+        add(
+            &mut index,
+            "directory",
+            "1.3.11.1",
+            &[
+                ("file-io", ">= 0.1.4"),
+                ("unix", ">= 2.8"),
+                ("filepath", ">= 1.5.0 && < 1.6"),
+                ("os-string", ">= 2.0.0 && < 2.1"),
+            ],
+        );
+        add(
+            &mut index,
+            "process",
+            "1.6.30.0",
+            &[("directory", ">= 1.1 && < 1.4"), old_filepath],
+        );
+        index
+    }
+
+    /// `directory-1.3.11.1` conflicts with the `filepath` selected for
+    /// `process`. The resolver undid its latest choice, `os-string`, which
+    /// has no part in that, forgot the requirement on `filepath` and went
+    /// on: the plan had `directory-1.3.11.1` beside `filepath-1.4.301.0`,
+    /// and `os-string` one release behind for no reason.
+    #[test]
+    fn test_conflicting_requirement_is_not_dropped() {
+        let index = index_with_filepath_split();
+        let resolver = Resolver::new(&index);
+
+        let plan = resolver
+            .resolve("process", &VersionConstraint::Any)
+            .unwrap();
+
+        assert_consistent(&index, &plan);
+        let version = |name: &str| plan.get_version(name).map(|v| v.to_string());
+        assert_eq!(version("filepath").as_deref(), Some("1.4.301.0"));
+        assert_eq!(version("directory").as_deref(), Some("1.3.10.1"));
+        // Only the rejected `directory` needed it.
+        assert_eq!(version("os-string"), None);
+    }
+
+    /// The choice to change can lie before choices that have no part in the
+    /// conflict: `left` has to go back a release so that `shared` suits
+    /// `right`, and `noise`, selected in between, keeps its newest release.
+    #[test]
+    fn test_backtracks_to_the_choice_that_conflicts() {
+        let mut index = PackageIndex::new();
+        add(&mut index, "shared", "1.0", &[]);
+        add(&mut index, "shared", "2.0", &[]);
+        add(&mut index, "left", "1.0", &[("shared", "< 2")]);
+        add(&mut index, "left", "2.0", &[("shared", ">= 2")]);
+        for version in ["1.0", "2.0", "3.0"] {
+            add(&mut index, "noise", version, &[]);
+        }
+        add(&mut index, "right", "1.0", &[("shared", "< 2")]);
+        add(
+            &mut index,
+            "top",
+            "1.0",
+            &[("right", ""), ("noise", ""), ("left", "")],
+        );
+        let resolver = Resolver::new(&index);
+
+        let plan = resolver.resolve("top", &VersionConstraint::Any).unwrap();
+
+        assert_consistent(&index, &plan);
+        let version = |name: &str| plan.get_version(name).unwrap().to_string();
+        assert_eq!(version("left"), "1.0");
+        assert_eq!(version("shared"), "1.0");
+        assert_eq!(version("noise"), "3.0");
+    }
+
+    /// Requirements that no versions meet together are an error, not a plan
+    /// that leaves one of them out.
+    #[test]
+    fn test_unsolvable_conflict_is_an_error() {
+        let mut index = PackageIndex::new();
+        add(&mut index, "shared", "1.0", &[]);
+        add(&mut index, "shared", "2.0", &[]);
+        for version in ["1.0", "2.0"] {
+            add(&mut index, "noise", version, &[]);
+        }
+        add(&mut index, "old", "1.0", &[("shared", "< 2")]);
+        add(
+            &mut index,
+            "new",
+            "1.0",
+            &[("noise", ""), ("shared", ">= 2")],
+        );
+        let resolver = Resolver::new(&index);
+
+        let result = resolver.resolve_all(&[Dependency::new("old"), Dependency::new("new")]);
+
+        match result {
+            Err(ResolveError::VersionConflict { package, .. }) => assert_eq!(package, "shared"),
+            other => panic!("expected a version conflict for shared, got {other:?}"),
+        }
+    }
+
+    /// Requirements on one package that are pending together are met by
+    /// one choice: the newest `shared` that `top` allows is 2.0, which the
+    /// project itself rules out.
+    #[test]
+    fn test_pending_requirements_on_a_package_are_met_together() {
+        let mut index = PackageIndex::new();
+        for version in ["1.0", "1.5", "2.0"] {
+            add(&mut index, "shared", version, &[]);
+        }
+        add(&mut index, "top", "1.0", &[("shared", ">= 1.5")]);
+        let resolver = Resolver::new(&index);
+        let below_2 = VersionConstraint::LessThan("2".parse().unwrap());
+
+        let plan = resolver
+            .resolve_all(&[
+                Dependency::with_constraint("shared", below_2),
+                Dependency::new("top"),
+            ])
+            .unwrap();
+
+        assert_consistent(&index, &plan);
+        assert_eq!(plan.get_version("shared").unwrap().to_string(), "1.5");
+    }
+
+    /// When no version meets them together, the error names all of them.
+    #[test]
+    fn test_no_matching_version_names_every_requirement() {
+        let mut index = PackageIndex::new();
+        for version in ["1.0", "2.0"] {
+            add(&mut index, "shared", version, &[]);
+        }
+        add(&mut index, "top", "1.0", &[("shared", ">= 1.5")]);
+        let resolver = Resolver::new(&index);
+        let below_2 = VersionConstraint::LessThan("2".parse().unwrap());
+
+        let result = resolver.resolve_all(&[
+            Dependency::with_constraint("shared", below_2),
+            Dependency::new("top"),
+        ]);
+
+        match result {
+            Err(ResolveError::NoMatchingVersion {
+                package,
+                constraint,
+                ..
+            }) => {
+                assert_eq!(package, "shared");
+                assert_eq!(constraint.to_string(), ">=1.5 && <2");
+            }
+            other => panic!("expected no matching version of shared, got {other:?}"),
+        }
+    }
+
+    /// Whether some combination of versions of `names`, added to `versions`,
+    /// meets `roots` and itself.
+    fn some_combination_fits(
+        index: &PackageIndex,
+        names: &[&str],
+        roots: &[Dependency],
+        versions: &mut HashMap<String, Version>,
+    ) -> bool {
+        let Some((name, rest)) = names.split_first() else {
+            return unmet(index, roots, versions).is_none();
+        };
+        if some_combination_fits(index, rest, roots, versions) {
+            return true;
+        }
+        let available: Vec<Version> = index
+            .get_package(name)
+            .map(|package| package.versions_descending().into_iter().cloned().collect())
+            .unwrap_or_default();
+        for version in available {
+            versions.insert(name.to_string(), version);
+            if some_combination_fits(index, rest, roots, versions) {
+                return true;
+            }
+        }
+        versions.remove(*name);
+        false
+    }
+
+    /// Numbers that look random and are the same on every run.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+
+        fn constraint(&mut self) -> VersionConstraint {
+            let version: Version = (1 + self.below(3)).to_string().parse().unwrap();
+            match self.below(5) {
+                0 => VersionConstraint::Any,
+                1 => VersionConstraint::Exact(version),
+                2 => VersionConstraint::LessThan(version),
+                _ => VersionConstraint::GreaterThanOrEqual(version),
+            }
+        }
+    }
+
+    /// On small indexes the resolver agrees with trying every combination
+    /// of versions: it finds a plan exactly when there is one, and its plan
+    /// meets every requirement.
+    #[test]
+    fn test_resolve_all_agrees_with_exhaustive_search() {
+        let names = ["a", "b", "c", "d"];
+        let mut numbers = Numbers(2026);
+        let (mut plans, mut errors) = (0, 0);
+
+        for case in 0..1500 {
+            let mut index = PackageIndex::new();
+            for name in names {
+                for version in 1..=1 + numbers.below(3) {
+                    let mut pv = PackageVersion::new(name, version.to_string().parse().unwrap());
+                    for _ in 0..numbers.below(3) {
+                        let dep = names[numbers.below(4) as usize];
+                        pv.add_dependency(Dependency::with_constraint(dep, numbers.constraint()));
+                    }
+                    index.add_package_version(pv);
+                }
+            }
+            let roots: Vec<Dependency> = (0..1 + numbers.below(2))
+                .map(|_| {
+                    let name = names[numbers.below(4) as usize];
+                    Dependency::with_constraint(name, numbers.constraint())
+                })
+                .collect();
+            let config = ResolverConfig {
+                prefer_newest: case % 2 == 0,
+                ..ResolverConfig::default()
+            };
+
+            let result = Resolver::with_config(&index, config).resolve_all(&roots);
+
+            match result {
+                Ok(plan) => {
+                    plans += 1;
+                    if let Some(problem) = unmet(&index, &roots, &versions_of(&plan)) {
+                        panic!("case {case}: {problem}");
+                    }
+                }
+                Err(error) => {
+                    errors += 1;
+                    assert!(
+                        !some_combination_fits(&index, &names, &roots, &mut HashMap::new()),
+                        "case {case}: {error}, but some versions fit"
+                    );
+                }
+            }
+        }
+
+        // Both outcomes are exercised.
+        assert!(
+            plans > 150 && errors > 150,
+            "{plans} plans, {errors} errors"
+        );
     }
 
     #[test]

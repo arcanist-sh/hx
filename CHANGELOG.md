@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- `hx lock` no longer writes a lockfile whose versions do not go together.
+  When a version conflicted with one selected earlier, the resolver undid
+  its latest choice, whichever package that was, and dropped the requirement
+  that had failed. For `pretty-simple` it locked `directory-1.3.11.1`, which
+  needs `filepath >= 1.5`, beside `filepath-1.4.301.0`, and `hx build` failed
+  in cabal's solver. The resolver now changes a choice that takes part in the
+  conflict and keeps every requirement. When no versions fit together,
+  `hx lock` fails and names the conflict.
 - `hx build --backend bhc --native` finds the resolution `hx lock` made on a
   machine with GHC installed. It looked it up under a key without the
   versions that GHC fixes, so right after `hx lock` it said "no cached

@@ -50,7 +50,7 @@ Customize resolver behavior with `ResolverConfig`:
 use hx_solver::ResolverConfig;
 
 let config = ResolverConfig {
-    // Maximum backtracking attempts before giving up
+    // Maximum number of versions to try before giving up
     max_attempts: 100_000,
 
     // Prefer newer versions (true) or older (false)
@@ -78,43 +78,54 @@ choices = []
 
 ### 2. Process Requirements
 
-For each pending requirement:
-
 ```
-while pending is not empty:
-    req = pending.pop()
-
-    if req.package already selected:
-        if selected version satisfies constraint:
+loop:
+    take requirements off pending, the last one first, until one is on
+    a package that has no version yet. For each one before it:
+        if the selected version satisfies the constraint:
             continue
         else:
-            backtrack or fail
+            conflict between the package and the one that requires it
 
-    candidates = find matching versions
-    if no candidates:
-        backtrack or fail
+    if pending is empty:
+        return success
 
-    select best candidate (newest by default)
-    save choice point with alternatives
-    add dependencies of selected version to pending
+    candidates = versions that this requirement and every other
+                 pending requirement on the package allow
+    save a choice: the package, its candidates, what is pending
+    select the best candidate (newest by default)
+    add dependencies of the selected version to pending
 ```
 
 ### 3. Backtracking
 
-When a conflict is found:
+A conflict names the packages whose selected versions cannot go together.
+Only another version of one of them can resolve it:
 
 ```
-backtrack():
+resolve(conflict):
     while choices not empty:
         choice = choices.pop()
         undo selection
 
-        if alternatives remain:
-            try next alternative
-            return success
+        if choice.package takes no part in the conflict:
+            continue
+
+        if candidates remain:
+            select the next candidate
+            pending = what was pending at the choice
+                      + dependencies of the selected version
+            return to step 2
+
+        conflict = what the candidates conflicted with
+                   + the packages that require choice.package
 
     return failure (no solution)
 ```
+
+Each choice keeps the requirements that were pending when it was made, so
+going back to it restores them. No requirement is dropped: every version in
+the plan satisfies the dependencies of every other version in it.
 
 ## Install Plan
 
@@ -205,7 +216,7 @@ By default, the resolver tries newest versions first (`prefer_newest: true`). Th
 
 ### Backtracking Limit
 
-The `max_attempts` limit (default: 100,000) prevents infinite loops on unsolvable problems. Increase for very large dependency trees.
+The `max_attempts` limit (default: 100,000) bounds the number of versions the resolver tries, so a problem it cannot settle ends with `Exhausted`. Increase for very large dependency trees.
 
 ### Pre-installed Packages
 
