@@ -77,9 +77,13 @@ pub async fn download_and_install_cabal(
         .unwrap_or_else(|| Platform::current().expect("Unsupported platform"));
 
     // Check if already installed
-    let manifest = ToolchainManifest::load(&options.toolchain_dir)?;
+    let mut manifest = ToolchainManifest::load(&options.toolchain_dir)?;
     if !options.force && manifest.is_cabal_installed(&options.version) {
         info!("Cabal {} is already installed", options.version);
+        if options.set_active {
+            manifest.set_active_cabal(&options.version)?;
+            manifest.save(&options.toolchain_dir)?;
+        }
         let installed = manifest.get_cabal(&options.version).unwrap().clone();
         return Ok(CabalInstallResult {
             installed,
@@ -631,5 +635,90 @@ mod tests {
 
         let cabal_path = cabal.cabal_path();
         assert!(cabal_path.ends_with("cabal") || cabal_path.ends_with("cabal.exe"));
+    }
+
+    #[tokio::test]
+    async fn test_already_installed_cabal_set_active_when_none_active() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut manifest = ToolchainManifest::new();
+        manifest.add_cabal(InstalledCabal::new(
+            "3.12.1.0",
+            tmp.path().join("cabal/3.12.1.0"),
+        ));
+        manifest.save(tmp.path()).unwrap();
+
+        let options = CabalDownloadOptions {
+            version: "3.12.1.0".to_string(),
+            toolchain_dir: tmp.path().to_path_buf(),
+            set_active: true,
+            ..Default::default()
+        };
+
+        let result = download_and_install_cabal(&options).await.unwrap();
+        assert!(result.was_cached);
+        assert_eq!(result.installed.version, "3.12.1.0");
+
+        let reloaded = ToolchainManifest::load(tmp.path()).unwrap();
+        assert_eq!(reloaded.active_cabal.as_deref(), Some("3.12.1.0"));
+    }
+
+    #[tokio::test]
+    async fn test_already_installed_cabal_set_active_switches_active_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut manifest = ToolchainManifest::new();
+        manifest.add_cabal(InstalledCabal::new(
+            "3.10.3.0",
+            tmp.path().join("cabal/3.10.3.0"),
+        ));
+        manifest.add_cabal(InstalledCabal::new(
+            "3.12.1.0",
+            tmp.path().join("cabal/3.12.1.0"),
+        ));
+        manifest.set_active_cabal("3.10.3.0").unwrap();
+        manifest.save(tmp.path()).unwrap();
+
+        let options = CabalDownloadOptions {
+            version: "3.12.1.0".to_string(),
+            toolchain_dir: tmp.path().to_path_buf(),
+            set_active: true,
+            ..Default::default()
+        };
+
+        let result = download_and_install_cabal(&options).await.unwrap();
+        assert!(result.was_cached);
+        assert_eq!(result.installed.version, "3.12.1.0");
+
+        let reloaded = ToolchainManifest::load(tmp.path()).unwrap();
+        assert_eq!(reloaded.active_cabal.as_deref(), Some("3.12.1.0"));
+    }
+
+    #[tokio::test]
+    async fn test_already_installed_cabal_without_set_active_leaves_active_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut manifest = ToolchainManifest::new();
+        manifest.add_cabal(InstalledCabal::new(
+            "3.10.3.0",
+            tmp.path().join("cabal/3.10.3.0"),
+        ));
+        manifest.add_cabal(InstalledCabal::new(
+            "3.12.1.0",
+            tmp.path().join("cabal/3.12.1.0"),
+        ));
+        manifest.set_active_cabal("3.10.3.0").unwrap();
+        manifest.save(tmp.path()).unwrap();
+
+        let options = CabalDownloadOptions {
+            version: "3.12.1.0".to_string(),
+            toolchain_dir: tmp.path().to_path_buf(),
+            set_active: false,
+            ..Default::default()
+        };
+
+        let result = download_and_install_cabal(&options).await.unwrap();
+        assert!(result.was_cached);
+        assert_eq!(result.installed.version, "3.12.1.0");
+
+        let reloaded = ToolchainManifest::load(tmp.path()).unwrap();
+        assert_eq!(reloaded.active_cabal.as_deref(), Some("3.10.3.0"));
     }
 }

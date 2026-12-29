@@ -78,9 +78,13 @@ pub async fn download_and_install_ghc(options: &DownloadOptions) -> Result<Insta
         .unwrap_or_else(|| Platform::current().expect("Unsupported platform"));
 
     // Check if already installed
-    let manifest = ToolchainManifest::load(&options.toolchain_dir)?;
+    let mut manifest = ToolchainManifest::load(&options.toolchain_dir)?;
     if !options.force && manifest.is_installed(&options.version) {
         info!("GHC {} is already installed", options.version);
+        if options.set_active {
+            manifest.set_active(&options.version)?;
+            manifest.save(&options.toolchain_dir)?;
+        }
         let installed = manifest.get_ghc(&options.version).unwrap().clone();
         return Ok(InstallResult {
             installed,
@@ -613,5 +617,75 @@ mod tests {
         } else {
             assert_eq!(name, "ghc");
         }
+    }
+
+    #[tokio::test]
+    async fn test_already_installed_ghc_set_active_when_none_active() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut manifest = ToolchainManifest::new();
+        manifest.add_ghc(InstalledGhc::new("9.8.2", tmp.path().join("ghc/9.8.2")));
+        manifest.save(tmp.path()).unwrap();
+
+        let options = DownloadOptions {
+            version: "9.8.2".to_string(),
+            toolchain_dir: tmp.path().to_path_buf(),
+            set_active: true,
+            ..Default::default()
+        };
+
+        let result = download_and_install_ghc(&options).await.unwrap();
+        assert!(result.was_cached);
+        assert_eq!(result.installed.version, "9.8.2");
+
+        let reloaded = ToolchainManifest::load(tmp.path()).unwrap();
+        assert_eq!(reloaded.active_ghc.as_deref(), Some("9.8.2"));
+    }
+
+    #[tokio::test]
+    async fn test_already_installed_ghc_set_active_switches_active_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut manifest = ToolchainManifest::new();
+        manifest.add_ghc(InstalledGhc::new("9.6.4", tmp.path().join("ghc/9.6.4")));
+        manifest.add_ghc(InstalledGhc::new("9.8.2", tmp.path().join("ghc/9.8.2")));
+        manifest.set_active("9.6.4").unwrap();
+        manifest.save(tmp.path()).unwrap();
+
+        let options = DownloadOptions {
+            version: "9.8.2".to_string(),
+            toolchain_dir: tmp.path().to_path_buf(),
+            set_active: true,
+            ..Default::default()
+        };
+
+        let result = download_and_install_ghc(&options).await.unwrap();
+        assert!(result.was_cached);
+        assert_eq!(result.installed.version, "9.8.2");
+
+        let reloaded = ToolchainManifest::load(tmp.path()).unwrap();
+        assert_eq!(reloaded.active_ghc.as_deref(), Some("9.8.2"));
+    }
+
+    #[tokio::test]
+    async fn test_already_installed_ghc_without_set_active_leaves_active_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut manifest = ToolchainManifest::new();
+        manifest.add_ghc(InstalledGhc::new("9.6.4", tmp.path().join("ghc/9.6.4")));
+        manifest.add_ghc(InstalledGhc::new("9.8.2", tmp.path().join("ghc/9.8.2")));
+        manifest.set_active("9.6.4").unwrap();
+        manifest.save(tmp.path()).unwrap();
+
+        let options = DownloadOptions {
+            version: "9.8.2".to_string(),
+            toolchain_dir: tmp.path().to_path_buf(),
+            set_active: false,
+            ..Default::default()
+        };
+
+        let result = download_and_install_ghc(&options).await.unwrap();
+        assert!(result.was_cached);
+        assert_eq!(result.installed.version, "9.8.2");
+
+        let reloaded = ToolchainManifest::load(tmp.path()).unwrap();
+        assert_eq!(reloaded.active_ghc.as_deref(), Some("9.6.4"));
     }
 }
